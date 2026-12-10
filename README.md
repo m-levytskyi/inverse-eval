@@ -103,7 +103,9 @@ py -3.11 bootstrap_windows.py
 
 Setup creates a local `.venv`, downloads the vendored `nflows_reflectorch` package and its Git LFS files, installs PyTorch plus the project dependencies, and prints the detected compute backend.
 
-By default, setup uses `TORCH_WHEEL=auto`, which tries to select the best repo-pinned backend for the current machine and falls back to the default CPU wheel whenever CUDA is unavailable or unsupported. On macOS, the default wheel can still expose the `mps` device at runtime on Apple Silicon.
+The framework is pinned to commit `04427478bfc6e4ad057eb3449df0dffa24253bc8`; setup checks out that revision without pulling a moving branch. PyTorch 2.7.1 uses `cu118`, `cu126`, or `cu128` wheels; drivers reporting CUDA 12.1–12.5 use `cu118` in auto mode.
+
+By default, setup uses `TORCH_WHEEL=auto`, which tries to select the best repo-pinned backend for the current machine and falls back to the default CPU wheel whenever CUDA is unavailable or unsupported. Evaluation runs use CPU by default, including on machines with CUDA available.
 
 The bootstrap only installs Python wheels. It does not install or repair NVIDIA drivers, CUDA toolkits, or other system dependencies.
 
@@ -128,7 +130,6 @@ On Windows:
 - Missing Git: install Git and retry after reopening the terminal.
 - Missing Git LFS: install Git LFS, run `git lfs install` once, and rerun setup.
 - Torch wheel mismatch: force CPU with `make setup TORCH_WHEEL=cpu` on macOS/Linux or `python bootstrap_windows.py --torch-wheel cpu` on Windows. You can also keep the default `auto` mode and let setup fall back automatically when CUDA is not usable.
-- Apple Silicon: use the default `auto` mode; PyTorch can still report `device mps` after install.
 - Windows `c10.dll` or `WinError 1114`: install or repair the Microsoft Visual C++ Redistributable 2015-2022 (x64), reboot if prompted, then rerun the Windows bootstrap.
 - Windows + Conda: if you launched setup from an activated Conda `base` shell, close it and rerun from a normal PowerShell window with `python bootstrap_windows.py`, since Conda DLLs can interfere with PyTorch imports in `.venv`.
 
@@ -139,6 +140,10 @@ On macOS/Linux, maintenance targets such as `make venv`, `make framework`, `make
 ## Notebooks (Quick Start)
 
 After setup, the notebooks are the easiest way to explore the pipeline:
+
+Inference notebooks default to CPU. Set `INFERENCE_DEVICE = "cuda"` in the
+notebook to use an available NVIDIA GPU. Saved outputs can reflect earlier
+runs on different hardware.
 
 
 
@@ -323,6 +328,8 @@ from simple_pipeline import run_single_experiment
 
 results = run_single_experiment(
     experiment_id="s000004",
+    data_directory="dataset/test",
+    inference_backend="nf",
     enable_preprocessing=True,
 )
 print(results["param_metrics"]["overall"]["constraint_mape"])
@@ -332,6 +339,7 @@ print(results["param_metrics"]["overall"]["constraint_mape"])
 
 ```bash
 .venv/bin/python batch_pipeline.py \
+  --data-directory dataset/test \
   --layer-count 1 \
   --num-experiments 100 \
   --priors-type constraint_based \
@@ -346,14 +354,18 @@ Key flags:
 
 | Flag | Values | Description |
 |------|--------|-------------|
-| `--layer-count` | `0`, `1`, `2` | Film layer count |
+| `--layer-count` | `1`, `2` | Film layer count |
 | `--num-experiments` | integer or omit | Experiments to process (omit = all) |
-| `--priors-deviation` | `5`, `30`, `99` | Constraint width as % of true value |
+| `--priors-deviation` | `5`, `30`, `99` | For constraint-based priors, width as % of the fixed evaluation range, limited by the selected model's support |
 | `--fix-sld-mode` | `none`, `backing`, `all` | Fix SLD parameters from ground truth |
 | `--use-prominent-features` | flag | Restrict to high-contrast curve subset |
-| `--inference-backend` | `nf` | Inference backend |
-| `--config-name` | filename | NF model YAML config file |
-| `--use-sigmas-input` | flag | Pass dR as additional model input |
+| `--inference-backend` | `predict`, `nf` | Inference backend |
+| `--config-name` | filename | Model YAML config file |
+| `--use-sigmas-input` | flag | Pass measured dR to inference, including the NF likelihood; the model controls whether dR is an input channel |
+
+NF selection uses the global maximum likelihood among finite posterior samples. By default its likelihood uses `sigma = 0.2 * R + 1e-12`; `--use-sigmas-input` switches to the supplied errors. Saved NF means, standard deviations, and percentiles describe unweighted proposal samples, even when importance sampling is enabled. Effective sample size is saved separately; singleton standard deviations are unavailable (`null`).
+
+Each batch saves `run_metadata.json` with its resolved configuration, model/environment identity, and completion status. Completed experiment records are written atomically under `experiments/`, so they survive interruption or a sweep timeout. The usual `batch_results.json` remains the final aggregate. Processing failures produce a nonzero exit status; all-outlier runs are explicitly marked as having no eligible results. Comparison tools also read older result directories, whose provenance is unavailable.
 
 ### Full parameter sweep
 
@@ -403,7 +415,8 @@ Core single-experiment workflow.
 |----------|-------------|
 | `run_single_experiment(experiment_id, layer_count, ...)` | Full pipeline for one experiment; returns metrics dict |
 | `load_experimental_data(path, enable_preprocessing, ...)` | Load Q/R/dR from `.dat` file with optional filtering |
-| `run_inference(model, q, curve, prior_bounds, ...)` | Execute NF inference, return prediction dict |
+| `run_inference(model, q, curve, prior_bounds, ...)` | Execute point-estimator inference, return model Q and prediction dict |
+| `run_nf_inference(model, q, curve, prior_bounds, ...)` | Execute NF inference and select the global maximum-likelihood sample |
 
 ### `batch_pipeline.py`
 
@@ -419,10 +432,12 @@ Windows (PowerShell, with `.venv` activated):
 python batch_pipeline.py [OPTIONS]
 ```
 
+Use `--device cuda` to run inference on an available NVIDIA GPU. The default is `cpu`.
+
 | Class / Function | Description |
 |-----------------|-------------|
 | `BatchInferencePipeline` | Orchestrates multi-experiment processing |
-| `.run_batch_inference()` | Main entry point; discovers experiments, runs pipeline, saves JSON |
+| `.run()` | Main entry point; discovers experiments, runs pipeline, saves JSON |
 
 ### `batch_sweep_runner.py`
 
@@ -437,6 +452,9 @@ Windows (PowerShell, with `.venv` activated):
 ```powershell
 python batch_sweep_runner.py --config sweep_configs/baseline.yaml
 ```
+
+Sweeps default to `cpu`. Set `inference_device: cuda` in the sweep YAML or pass
+`--device cuda` to the Python command. The command-line option overrides YAML.
 
 | Class / Function | Description |
 |-----------------|-------------|
@@ -474,7 +492,11 @@ Discovers experiment files, parses true structural parameters from `model.dat`, 
 
 Calculates MAPE variants:
 - **Standard MAPE**: `|pred - true| / |true| × 100`
-- **Constraint MAPE**: `|pred - true| / constraint_width × 100` — normalises by prior half-width rather than true value, making it interpretable across different parameter scales
+- **Constraint MAPE**: `|pred - true| / constraint_width × 100` — normalises by the fixed global range in `model_constraints.json` (999 for thickness, 60 for roughness, 24 for SLD). Changing a run's prior width does not change this denominator. The production NF metric uses the global maximum-likelihood sample; truth-selected clustered modes are an oracle diagnostic.
+
+`make test`, `make lint`, `make type-check`, and `make pre-commit` use the existing root `.venv` without installing or upgrading packages. Install dependencies explicitly with the setup/dependency targets.
+
+The positional-pickle comparison and denoising scripts require the complete ordered experiment sequence `s000000` through the final pickle row. Subsets, gaps, and duplicate IDs are rejected before curve generation to prevent row misalignment.
 
 ### `find_prominent_peaks.py`
 
